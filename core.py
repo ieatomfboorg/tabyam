@@ -289,14 +289,39 @@ def main():
     x = y = 0
     down = press = release = ignored = clicked = False
     pb = None
+    mt = False
+    cur = 0
+    slots = {}
+    owner = None
 
     def handle(ev):
-        nonlocal x, y, down, press, release, ignored, clicked, pb
-        if ev.type == e.EV_ABS and ev.code == e.ABS_X:
+        nonlocal x, y, down, press, release, ignored, clicked, pb, mt, cur, owner
+        if ev.type == e.EV_ABS and ev.code == e.ABS_MT_SLOT:
+            mt = True
+            cur = ev.value
+        elif ev.type == e.EV_ABS and ev.code == e.ABS_MT_TRACKING_ID:
+            mt = True
+            if ev.value < 0:
+                slots.pop(cur, None)
+                if cur == owner:
+                    owner = None
+                    down = False
+                    release = True
+            else:
+                slots[cur] = {"x": 0, "y": 0, "new": True}
+        elif ev.type == e.EV_ABS and ev.code == e.ABS_MT_POSITION_X:
+            mt = True
+            if cur in slots:
+                slots[cur]["x"] = ev.value - minx
+        elif ev.type == e.EV_ABS and ev.code == e.ABS_MT_POSITION_Y:
+            mt = True
+            if cur in slots:
+                slots[cur]["y"] = ev.value - miny
+        elif ev.type == e.EV_ABS and ev.code == e.ABS_X and not mt:
             x = ev.value - minx
-        elif ev.type == e.EV_ABS and ev.code == e.ABS_Y:
+        elif ev.type == e.EV_ABS and ev.code == e.ABS_Y and not mt:
             y = ev.value - miny
-        elif ev.type == e.EV_KEY and ev.code == e.BTN_TOUCH:
+        elif ev.type == e.EV_KEY and ev.code == e.BTN_TOUCH and not mt:
             if ev.value:
                 down = press = True
             else:
@@ -311,7 +336,18 @@ def main():
             if not ev.value:
                 pb = None
         elif ev.type == e.EV_SYN:
-            if press:
+            if mt:
+                for k, s in slots.items():
+                    if s["new"]:
+                        s["new"] = False
+                        if owner is None and x0 <= s["x"] <= x1 and y0 <= s["y"] <= y1:
+                            owner = k
+                            down = press = True
+                if owner in slots:
+                    x = slots[owner]["x"]
+                    y = slots[owner]["y"]
+                ignored = owner is None and bool(slots)
+            elif press:
                 ignored = not (x0 <= x <= x1 and y0 <= y <= y1)
             if (down or press) and not ignored:
                 ui.write(e.EV_ABS, e.ABS_X, scale(x, x0, x1))
