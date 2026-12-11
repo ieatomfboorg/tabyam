@@ -22,6 +22,30 @@ PY = sys.executable
 CORE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "core.py")
 CORE_CMD = [PY, "--core"] if getattr(sys, "frozen", False) else [PY, CORE]
 CONF = os.path.expanduser("~/.config/tabyam/config.json")
+VERSION = "0.4.0"
+LOGDIR = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "tabyam")
+LOGFILE = os.path.join(LOGDIR, "tabyam.log")
+import logging
+import logging.handlers
+
+log = logging.getLogger("tabyam")
+log.setLevel(logging.INFO)
+try:
+    os.makedirs(LOGDIR, exist_ok=True)
+    _h = logging.handlers.RotatingFileHandler(LOGFILE, maxBytes=262144, backupCount=3, encoding="utf-8")
+    _h.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    log.addHandler(_h)
+except OSError:
+    pass
+
+
+def _hook(t, v, tb):
+    log.error("Uncaught exception", exc_info=(t, v, tb))
+    sys.__excepthook__(t, v, tb)
+
+
+sys.excepthook = _hook
+log.info("Tabyam %s started", VERSION)
 ACCENTS = ["#2563eb", "#7c3aed", "#db2777", "#16a34a", "#ea580c"]
 PRESETS = [("Full", None), ("16:9", (16, 9)), ("16:10", (16, 10)), ("4:3", (4, 3)), ("3:4", (3, 4)), ("1:1", (1, 1)), ("Quarter", "q")]
 PAL = {
@@ -441,6 +465,340 @@ class Bench(QWidget):
         q.drawText(QRectF(0, self.height() - 28, self.width(), 24), Qt.AlignmentFlag.AlignCenter, msg)
 
 
+from PyQt6.QtCore import QSize
+from PyQt6.QtGui import QImage
+from PyQt6.QtWidgets import QButtonGroup
+
+BOARD_COLORS = ["#111111", "#ffffff", "#e53935", "#fb8c00", "#fdd835", "#43a047", "#00897b", "#1e88e5", "#3949ab", "#8e24aa", "#d81b60", "#6d4c41"]
+
+
+def flood(img, x, y, color, tol=150):
+    w, h = img.width(), img.height()
+    if not (0 <= x < w and 0 <= y < h):
+        return
+    ptr = img.bits()
+    ptr.setsize(img.sizeInBytes())
+    buf = memoryview(ptr).cast("I")
+    st = img.bytesPerLine() // 4
+    new = QColor(color).rgb() & 0xFFFFFFFF
+    seed = buf[y * st + x]
+    if seed == new:
+        return
+    tr, tg, tb = (seed >> 16) & 255, (seed >> 8) & 255, seed & 255
+
+    def ok(c):
+        return c != new and abs(((c >> 16) & 255) - tr) + abs(((c >> 8) & 255) - tg) + abs((c & 255) - tb) <= tol
+
+    stack = [(x, y)]
+    while stack:
+        cx, cy = stack.pop()
+        row = cy * st
+        if not ok(buf[row + cx]):
+            continue
+        l = cx
+        while l > 0 and ok(buf[row + l - 1]):
+            l -= 1
+        r = cx
+        while r < w - 1 and ok(buf[row + r + 1]):
+            r += 1
+        for i in range(l, r + 1):
+            buf[row + i] = new
+        for ny in (cy - 1, cy + 1):
+            if 0 <= ny < h:
+                nrow = ny * st
+                inspan = False
+                for i in range(l, r + 1):
+                    if ok(buf[nrow + i]):
+                        if not inspan:
+                            stack.append((i, ny))
+                            inspan = True
+                    else:
+                        inspan = False
+
+
+class Swatches(QWidget):
+    picked = pyqtSignal(QColor)
+
+    def __init__(self):
+        super().__init__()
+        self.cell = 30
+        self.edge = 10
+        self.sel = 0
+        self.accent = QColor(ACCENTS[4])
+        self.pal = PAL["dark"]
+        self.setFixedSize(3 * self.cell + 2 * self.edge, 4 * self.cell + 2 * self.edge)
+
+    def paintEvent(self, ev):
+        q = QPainter(self)
+        q.setRenderHint(QPainter.RenderHint.Antialiasing)
+        q.setPen(QPen(QColor(self.pal["padline"]), 2))
+        q.setBrush(QColor(self.pal["pad"]))
+        q.drawRoundedRect(QRectF(1, 1, self.width() - 2, self.height() - 2), 18, 18)
+        for i, c in enumerate(BOARD_COLORS):
+            cx = self.edge + (i % 3) * self.cell + self.cell / 2
+            cy = self.edge + (i // 3) * self.cell + self.cell / 2
+            q.setPen(QPen(QColor(self.pal["padline"]), 1))
+            q.setBrush(QColor(c))
+            q.drawEllipse(QPointF(cx, cy), 10, 10)
+            if i == self.sel:
+                q.setPen(QPen(self.accent, 2))
+                q.setBrush(Qt.BrushStyle.NoBrush)
+                q.drawEllipse(QPointF(cx, cy), 13, 13)
+
+    def mousePressEvent(self, ev):
+        col = int((ev.position().x() - self.edge) // self.cell)
+        row = int((ev.position().y() - self.edge) // self.cell)
+        if 0 <= col < 3 and 0 <= row < 4:
+            self.sel = row * 3 + col
+            self.update()
+            self.picked.emit(QColor(BOARD_COLORS[self.sel]))
+
+
+class BoardCanvas(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setMinimumSize(360, 240)
+        self.area = [0.0, 0.0, 1.0, 1.0]
+        self.aspect = 1816 / 1101
+        self.accent = QColor(ACCENTS[4])
+        self.pal = PAL["dark"]
+        self.note = ""
+        self.tool = "pen"
+        self.color = QColor(BOARD_COLORS[0])
+        self.img = None
+        self.pt = None
+        self.last = None
+        self.start = None
+        self.cur = None
+        self.dprev = False
+        self.live = False
+
+    def board_rect(self):
+        a = self.area
+        r = max(0.2, min(5.0, a[2] * self.aspect / max(a[3], 1e-6)))
+        m = 8
+        aw, ah = self.width() - 2 * m, self.height() - 2 * m - 24
+        if aw / ah > r:
+            h = ah
+            w = h * r
+        else:
+            w = aw
+            h = w / r
+        return QRectF((self.width() - w) / 2, m + (ah - h) / 2, w, h)
+
+    def ensure(self):
+        rect = self.board_rect()
+        size = QSize(max(int(rect.width()), 1), max(int(rect.height()), 1))
+        if self.img is None:
+            self.img = QImage(size, QImage.Format.Format_RGB32)
+            self.img.fill(QColor("white"))
+        elif self.img.size() != size:
+            self.img = self.img.scaled(size)
+        return rect
+
+    def clear(self):
+        if self.img is not None:
+            self.img.fill(QColor("white"))
+        self.update()
+
+    def pen(self, width, color):
+        return QPen(color, width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+
+    def shape(self, q, a, b):
+        if self.tool == "line":
+            q.drawLine(a, b)
+        elif self.tool == "rect":
+            q.drawRect(QRectF(a, b).normalized())
+        else:
+            q.drawEllipse(QRectF(a, b).normalized())
+
+    def stroke(self, pos):
+        q = QPainter(self.img)
+        q.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if self.tool == "eraser":
+            q.setPen(self.pen(16, QColor("white")))
+        else:
+            q.setPen(self.pen(3, self.color))
+        if self.last is None:
+            q.drawPoint(pos)
+        else:
+            q.drawLine(self.last, pos)
+        q.end()
+        self.last = pos
+
+    def commit(self):
+        q = QPainter(self.img)
+        q.setRenderHint(QPainter.RenderHint.Antialiasing)
+        q.setPen(self.pen(3, self.color))
+        q.setBrush(Qt.BrushStyle.NoBrush)
+        self.shape(q, self.start, self.cur)
+        q.end()
+
+    def feed(self, x, y, d):
+        self.ensure()
+        a = self.area
+        press = d and not self.dprev
+        self.dprev = d
+        pos = None
+        if d and a[0] <= x <= a[0] + a[2] and a[1] <= y <= a[1] + a[3]:
+            pos = QPointF((x - a[0]) / a[2] * self.img.width(), (y - a[1]) / a[3] * self.img.height())
+        if press:
+            self.live = pos is not None
+        if not d:
+            if self.live and self.start is not None and self.cur is not None:
+                self.commit()
+            self.last = self.start = self.cur = None
+            self.live = False
+            self.pt = None
+            self.update()
+            return
+        if not self.live or pos is None:
+            self.last = None
+            self.pt = None
+            self.update()
+            return
+        self.pt = pos
+        if self.tool in ("pen", "eraser"):
+            self.stroke(pos)
+        elif self.tool == "fill":
+            if press:
+                flood(self.img, int(pos.x()), int(pos.y()), self.color)
+        else:
+            if self.start is None:
+                self.start = pos
+            self.cur = pos
+        self.update()
+
+    def paintEvent(self, ev):
+        rect = self.ensure()
+        q = QPainter(self)
+        q.setRenderHint(QPainter.RenderHint.Antialiasing)
+        q.drawImage(rect.topLeft(), self.img)
+        q.setPen(QPen(QColor(self.pal["padline"]), 2))
+        q.setBrush(Qt.BrushStyle.NoBrush)
+        q.drawRect(rect)
+        q.save()
+        q.translate(rect.topLeft())
+        if self.start is not None and self.cur is not None and self.tool in ("line", "rect", "circle"):
+            q.setPen(self.pen(3, self.color))
+            self.shape(q, self.start, self.cur)
+        if self.pt is not None:
+            q.setPen(QPen(QColor(self.pal["pad"]), 2))
+            q.setBrush(QColor(self.accent).lighter(160))
+            q.drawEllipse(self.pt, 7, 7)
+        q.restore()
+        msg = self.note or "Touch the trackpad inside your area to draw."
+        q.setPen(QColor(self.pal["mute"]))
+        q.drawText(QRectF(0, self.height() - 24, self.width(), 22), Qt.AlignmentFlag.AlignCenter, msg)
+
+
+class WhiteBoard(QWidget):
+    def __init__(self):
+        super().__init__()
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(12)
+        self.board = BoardCanvas()
+        lay.addWidget(self.board, 1)
+        side = QVBoxLayout()
+        side.setSpacing(10)
+        self.sw = Swatches()
+        self.sw.picked.connect(self.on_color)
+        side.addWidget(self.sw)
+        grid = QGridLayout()
+        grid.setSpacing(6)
+        self.group = QButtonGroup(self)
+        self.btns = {}
+        tools = (("Pen", "pen"), ("Eraser", "eraser"), ("Fill", "fill"), ("Line", "line"), ("Rect-", "rect"), ("Circle", "circle"))
+        for i, (name, key) in enumerate(tools):
+            b = QPushButton(name)
+            b.setObjectName("seg")
+            b.setCheckable(True)
+            b.setChecked(key == "pen")
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(lambda _, k=key: self.set_tool(k))
+            self.group.addButton(b)
+            self.btns[key] = b
+            grid.addWidget(b, i // 2, i % 2)
+        side.addLayout(grid)
+        clr = QPushButton("Clear")
+        clr.setObjectName("seg")
+        clr.setCursor(Qt.CursorShape.PointingHandCursor)
+        clr.clicked.connect(self.board.clear)
+        side.addWidget(clr)
+        side.addStretch()
+        lay.addLayout(side)
+        self.restyle(QColor(ACCENTS[4]))
+
+    def restyle(self, c):
+        css = "QPushButton:checked{border:1px solid %s;}" % c.name()
+        for b in self.btns.values():
+            b.setStyleSheet(css)
+
+    def set_tool(self, k):
+        self.board.tool = k
+        self.board.start = self.board.cur = None
+
+    def on_color(self, c):
+        self.board.color = c
+        if self.board.tool == "eraser":
+            self.btns["pen"].setChecked(True)
+            self.set_tool("pen")
+
+    def feed(self, x, y, d):
+        self.board.feed(x, y, d)
+
+    @property
+    def area(self):
+        return self.board.area
+
+    @area.setter
+    def area(self, v):
+        self.board.area = v
+        self.board.update()
+
+    @property
+    def aspect(self):
+        return self.board.aspect
+
+    @aspect.setter
+    def aspect(self, v):
+        self.board.aspect = v
+        self.board.update()
+
+    @property
+    def accent(self):
+        return self.board.accent
+
+    @accent.setter
+    def accent(self, v):
+        self.board.accent = v
+        self.sw.accent = v
+        self.sw.update()
+        self.restyle(QColor(v))
+        self.board.update()
+
+    @property
+    def pal(self):
+        return self.board.pal
+
+    @pal.setter
+    def pal(self, v):
+        self.board.pal = v
+        self.sw.pal = v
+        self.sw.update()
+        self.board.update()
+
+    @property
+    def note(self):
+        return self.board.note
+
+    @note.setter
+    def note(self, v):
+        self.board.note = v
+        self.board.update()
+
+
 class DevicePicker(QWidget):
     picked = pyqtSignal(str)
 
@@ -542,16 +900,75 @@ class Guide(QDialog):
         bl.addStretch()
         self.stack.addWidget(b)
 
+        m = QWidget()
+        ml = QVBoxLayout(m)
+        ml.setContentsMargins(0, 0, 0, 0)
+        ml.setSpacing(8)
+        ml.addWidget(win.lab("Map your area", "page"))
+        ml.addWidget(win.lab("Drag the box to move it, drag a dot to resize it, or scroll over it to scale it.", "hint"))
+        ml.addSpacing(8)
+        self.areabox = Canvas()
+        self.areabox.accent = win.canvas.accent
+        self.areabox.pal = win.canvas.pal
+        self.areabox.aspect = win.canvas.aspect
+        self.areabox.area = win.canvas.area
+        self.areabox.changed.connect(win.on_drag)
+        self.areabox.sized.connect(win.on_sized)
+        self.areabox.done.connect(win.commit)
+        ml.addWidget(self.areabox, 1)
+        self.stack.addWidget(m)
+
         c = QWidget()
         cl = QVBoxLayout(c)
         cl.setContentsMargins(0, 0, 0, 0)
         cl.setSpacing(8)
         cl.addWidget(win.lab("Try it out", "page"))
-        cl.addWidget(win.lab("This test bench indicates how Tabyam works, and if it works.", "hint"))
+        cl.addWidget(win.lab("Scribble with your trackpad. Only touches inside your area draw.", "hint"))
         cl.addSpacing(8)
-        self.bench = win.make_bench()
+        self.bench = win.make_board()
         cl.addWidget(self.bench, 1)
         self.stack.addWidget(c)
+
+        k = QWidget()
+        kl = QVBoxLayout(k)
+        kl.setContentsMargins(0, 0, 0, 0)
+        kl.setSpacing(8)
+        kl.addWidget(win.lab("Set a toggle keybind", "page"))
+        kl.addWidget(win.lab("Click the button, then hold up to 3 keys and let go to save. Press them anytime to turn Tabyam on or off.", "hint"))
+        kl.addSpacing(16)
+        kr = QHBoxLayout()
+        kr.setSpacing(8)
+        self.keybtn = QPushButton(pretty(win.conf["stop"]))
+        self.keybtn.setObjectName("seg")
+        self.keybtn.setMinimumWidth(180)
+        self.keybtn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.keybtn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.keybtn.clicked.connect(win.on_record)
+        kc = QPushButton("Clear")
+        kc.setObjectName("seg")
+        kc.setCursor(Qt.CursorShape.PointingHandCursor)
+        kc.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        kc.clicked.connect(win.on_clear)
+        kr.addWidget(self.keybtn)
+        kr.addWidget(kc)
+        kr.addStretch()
+        kl.addLayout(kr)
+        kl.addStretch()
+        self.stack.addWidget(k)
+
+        z = QWidget()
+        zl = QVBoxLayout(z)
+        zl.setContentsMargins(0, 0, 0, 0)
+        zl.setSpacing(8)
+        zl.addWidget(win.lab("That's it!", "page"))
+        zl.addWidget(win.lab("You're all set. Press Run and enjoy Tabyam~", "hint"))
+        zl.addStretch()
+        self.stack.addWidget(z)
+
+        self.poll = QTimer(self)
+        self.poll.setInterval(100)
+        self.poll.timeout.connect(self.sync_rec)
+        self.poll.start()
 
         foot = QHBoxLayout()
         foot.setSpacing(8)
@@ -574,23 +991,44 @@ class Guide(QDialog):
         self.fwd.clicked.connect(self.advance)
         self.show_step(0)
 
+    def keyPressEvent(self, ev):
+        if self.win.rec:
+            ev.accept()
+            return
+        super().keyPressEvent(ev)
+
+    def sync_rec(self):
+        busy = self.win.rec is not None
+        for b in (self.skip, self.back, self.fwd):
+            if b.isEnabled() == busy:
+                b.setEnabled(not busy)
+
     def show_step(self, i):
+        if i != 4 and self.win.rec:
+            self.win.cancel_record()
         self.step = i
         self.stack.setCurrentIndex(i)
-        self.count.setText(f"{i + 1} of 3")
+        last = self.stack.count() - 1
+        self.count.setText(f"{i + 1} of {last + 1}")
         self.back.setVisible(i > 0)
-        self.skip.setVisible(i < 2)
-        self.fwd.setText("Done" if i == 2 else "Next")
+        self.skip.setVisible(i < last)
+        self.fwd.setText("Exit" if i == last else "Next")
+        if i == 2:
+            self.areabox.area = self.win.canvas.area
+            self.areabox.update()
         self.win.update_watch()
 
     def advance(self):
-        if self.step == 2:
+        if self.step == self.stack.count() - 1:
             self.accept()
         else:
             self.show_step(self.step + 1)
 
     def done(self, r):
         w = self.win
+        self.poll.stop()
+        if w.rec:
+            w.cancel_record()
         w.conf["seen"] = True
         save_conf(w.conf)
         if self.bench in w.benches:
@@ -846,6 +1284,17 @@ class Window(QWidget):
         kl.addLayout(kr)
         kl.addWidget(self.lab("Click, then hold up to 3 keys and let go to save. Press them anytime to turn Tabyam on or off, even while a game has focus.", "hint"))
         c2.addWidget(b3)
+        b4, lgl = self.card("Troubleshooting")
+        lgb = QPushButton("Export logs")
+        lgb.setObjectName("seg")
+        lgb.setCursor(Qt.CursorShape.PointingHandCursor)
+        lgb.clicked.connect(self.on_export)
+        lgr = QHBoxLayout()
+        lgr.addWidget(lgb)
+        lgr.addStretch()
+        lgl.addLayout(lgr)
+        lgl.addWidget(self.lab("Saves a zip with Tabyam's logs and basic system info, nothing personal. Attach it when reporting a bug.", "hint"))
+        c2.addWidget(b4)
         c2.addStretch()
 
         self.stack = QStackedWidget()
@@ -1130,6 +1579,57 @@ class Window(QWidget):
         self.go.setChecked(not self.go.isChecked())
         self.toggle()
 
+    def on_export(self):
+        import platform
+        import zipfile
+        from PyQt6.QtCore import QT_VERSION_STR
+        from PyQt6.QtWidgets import QFileDialog, QMessageBox
+
+        dest, _ = QFileDialog.getSaveFileName(self, "Export logs", os.path.expanduser("~/tabyam-logs.zip"), "Zip (*.zip)")
+        if not dest:
+            return
+        distro = ""
+        try:
+            with open("/etc/os-release") as f:
+                for line in f:
+                    if line.startswith("PRETTY_NAME="):
+                        distro = line.split("=", 1)[1].strip().strip(chr(34))
+        except OSError:
+            pass
+        info = [
+            "Tabyam: " + VERSION,
+            "Distro: " + distro,
+            "Kernel: " + platform.release(),
+            "Python: " + platform.python_version(),
+            "Qt: " + QT_VERSION_STR,
+            "Session: " + os.environ.get("XDG_SESSION_TYPE", "unknown"),
+            "Desktop: " + os.environ.get("XDG_CURRENT_DESKTOP", "unknown"),
+            "Touchpad: " + (self.pad["name"] if self.pad else "none"),
+            "Running: " + str(self.proc is not None),
+            "Last error: " + (self.err or "none"),
+        ]
+        try:
+            with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as z:
+                z.writestr("info.txt", "\n".join(info) + "\n")
+                if os.path.exists(CONF):
+                    z.write(CONF, "config.json")
+                if os.path.isdir(LOGDIR):
+                    for n in sorted(os.listdir(LOGDIR)):
+                        if n.startswith("tabyam.log"):
+                            z.write(os.path.join(LOGDIR, n), n)
+        except OSError as ex:
+            log.error("export failed: %s", ex)
+            QMessageBox.warning(self, "Tabyam", "Uh oh! I couldn't write the logs file.")
+            return
+        log.info("logs exported to %s", dest)
+        QMessageBox.information(self, "Tabyam", "Logs saved to " + dest)
+
+    def set_keytext(self, t):
+        self.keybtn.setText(t)
+        g = self.guide
+        if g is not None and hasattr(g, "keybtn"):
+            g.keybtn.setText(t)
+
     def on_record(self):
         if self.rec:
             self.cancel_record()
@@ -1139,7 +1639,7 @@ class Window(QWidget):
         self.rec.readyReadStandardOutput.connect(self.rec_out)
         self.rec.finished.connect(self.rec_done)
         self.rec.start(PY, [CORE, "-record"])
-        self.keybtn.setText("Press keys…")
+        self.set_keytext("Press keys…")
 
     def rec_out(self):
         if not self.rec:
@@ -1153,7 +1653,7 @@ class Window(QWidget):
                 self.conf["stop"] = d["keys"]
                 save_conf(self.conf)
             else:
-                self.keybtn.setText(pretty(d["keys"]) + " …")
+                self.set_keytext(pretty(d["keys"]) + " …")
 
     def rec_done(self):
         r = self.rec
@@ -1164,7 +1664,7 @@ class Window(QWidget):
         if msg:
             self.err = msg.splitlines()[-1]
             self.update_status()
-        self.keybtn.setText(pretty(self.conf["stop"]))
+        self.set_keytext(pretty(self.conf["stop"]))
         r.deleteLater()
         self.start_listener()
 
@@ -1174,14 +1674,14 @@ class Window(QWidget):
             r.kill()
             r.waitForFinished(500)
             r.deleteLater()
-        self.keybtn.setText(pretty(self.conf["stop"]))
+        self.set_keytext(pretty(self.conf["stop"]))
         self.start_listener()
 
     def on_clear(self):
         self.cancel_record()
         self.conf["stop"] = []
         save_conf(self.conf)
-        self.keybtn.setText(pretty([]))
+        self.set_keytext(pretty([]))
         self.start_listener()
 
     def refresh_pickers(self):
@@ -1191,6 +1691,15 @@ class Window(QWidget):
 
     def make_bench(self):
         bn = Bench()
+        bn.accent = QColor(ACCENTS[self.conf["accent"]])
+        bn.pal = self.pal()
+        bn.aspect = self.canvas.aspect
+        bn.area = self.canvas.area
+        self.benches.append(bn)
+        return bn
+
+    def make_board(self):
+        bn = WhiteBoard()
         bn.accent = QColor(ACCENTS[self.conf["accent"]])
         bn.pal = self.pal()
         bn.aspect = self.canvas.aspect
@@ -1226,7 +1735,7 @@ class Window(QWidget):
 
     def update_watch(self):
         page = self.stack.currentIndex() == 1 and self.isVisible()
-        guide = self.guide is not None and self.guide.step == 2
+        guide = self.guide is not None and self.guide.step == 3
         want = (page or guide) and self.proc is None and self.pad is not None
         note = ""
         if self.proc is not None:
@@ -1314,12 +1823,14 @@ class Window(QWidget):
         if not self.conf["tap"]:
             cmd.append("-notap")
         self.proc = subprocess.Popen(cmd, stderr=subprocess.PIPE, text=True)
+        log.info("core started: %s", " ".join(cmd))
         self.t0 = time.monotonic()
 
     def stop_core(self):
         p, self.proc = self.proc, None
         if p is None:
             return
+        log.info("core stopping")
         if p.poll() is None:
             p.send_signal(signal.SIGINT)
             try:
@@ -1341,6 +1852,7 @@ class Window(QWidget):
         if p and p.poll() is not None:
             msg = p.stderr.read().strip() if p.stderr else ""
             self.proc = None
+            log.warning("core exited with code %s: %s", p.returncode, msg or "no output")
             if msg:
                 self.err = msg.splitlines()[-1]
             elif p.returncode not in (0, -2, 130):
@@ -1386,6 +1898,26 @@ app.setDesktopFileName("tabyam")
 from PyQt6.QtWidgets import QMenu, QSystemTrayIcon
 
 app.setQuitOnLastWindowClosed(False)
+from PyQt6.QtNetwork import QLocalServer, QLocalSocket
+
+inst_name = "tabyam-instance-" + str(os.getuid())
+probe = QLocalSocket()
+probe.connectToServer(inst_name)
+if probe.waitForConnected(300):
+    probe.write(b"show")
+    probe.flush()
+    probe.waitForBytesWritten(300)
+    from PyQt6.QtWidgets import QMessageBox
+
+    box = QMessageBox()
+    box.setWindowTitle("Tabyam")
+    box.setText("Uh oh! There is already a Tabyam instance running.")
+    box.setInformativeText("Check your system tray for the Tabyam icon, or kill the existing Tabyam instance to run a new one.")
+    box.exec()
+    sys.exit(0)
+QLocalServer.removeServer(inst_name)
+inst_server = QLocalServer()
+inst_server.listen(inst_name)
 win = Window()
 win.resize(1100, 720)
 win.setMinimumSize(1000, 640)
@@ -1413,6 +1945,16 @@ act = menu.addAction("Run")
 act.triggered.connect(win.go.click)
 menu.addAction("Quit").triggered.connect(quit_app)
 tray.setContextMenu(menu)
+
+
+def on_second_launch():
+    conn = inst_server.nextPendingConnection()
+    if conn is not None:
+        conn.disconnectFromServer()
+    show_win()
+
+
+inst_server.newConnection.connect(on_second_launch)
 tray.activated.connect(lambda r: show_win() if r == QSystemTrayIcon.ActivationReason.Trigger else None)
 
 

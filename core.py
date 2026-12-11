@@ -305,8 +305,13 @@ def main():
                 slots.pop(cur, None)
                 if cur == owner:
                     owner = None
-                    down = False
-                    release = True
+                    for k, sl in slots.items():
+                        if x0 <= sl["x"] <= x1 and y0 <= sl["y"] <= y1:
+                            owner = k
+                            break
+                    if owner is None:
+                        down = False
+                        release = True
             else:
                 slots[cur] = {"x": 0, "y": 0, "new": True}
         elif ev.type == e.EV_ABS and ev.code == e.ABS_MT_POSITION_X:
@@ -343,6 +348,12 @@ def main():
                         if owner is None and x0 <= s["x"] <= x1 and y0 <= s["y"] <= y1:
                             owner = k
                             down = press = True
+                if owner is None:
+                    for k, sl in slots.items():
+                        if x0 <= sl["x"] <= x1 and y0 <= sl["y"] <= y1:
+                            owner = k
+                            down = True
+                            break
                 if owner in slots:
                     x = slots[owner]["x"]
                     y = slots[owner]["y"]
