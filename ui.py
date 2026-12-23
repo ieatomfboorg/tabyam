@@ -67,7 +67,7 @@ def clamp(v, lo, hi):
 
 
 def load_conf():
-    d = {"tap": True, "accent": 4, "theme": "dark", "x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0, "stop": [], "profiles": {}, "device": "", "seen": False}
+    d = {"tap": True, "accent": 4, "theme": "dark", "x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0, "stop": [], "profiles": {}, "device": "", "seen": False, "sayori": True}
     try:
         with open(CONF) as f:
             d.update(json.load(f))
@@ -1213,6 +1213,12 @@ class Window(QWidget):
         self.tap.changed.connect(self.on_tap)
         bl.addWidget(self.tap)
         bl.addWidget(self.lab("On by default, if turned off your trackpad won't click nor drag when used.", "hint"))
+        bl.addSpacing(6)
+        bl.addWidget(self.lab("Close to tray"))
+        self.switch = Seg(["On", "Off"], 0 if c["sayori"] else 1)
+        self.switch.changed.connect(self.dih_swih)
+        bl.addWidget(self.switch)
+        bl.addWidget(self.lab("Turning this option off requires Tabyam to be open at all times so it functions. Default is on.", "hint"))
         c1.addWidget(b1)
         bt, tl2 = self.card("Touchpad")
         picker = DevicePicker()
@@ -1516,6 +1522,11 @@ class Window(QWidget):
         if self.proc and self.proc.poll() is None:
             self.proc.send_signal(signal.SIGUSR1 if self.conf["tap"] else signal.SIGUSR2)
         self.update_strip()
+
+    def dih_swih(self, i):
+        self.switch.set(i)
+        self.conf["sayori"] = i == 0
+        save_conf(self.conf)
 
     def apply_style(self):
         ac = ACCENTS[self.conf["accent"]]
@@ -1879,7 +1890,7 @@ class Window(QWidget):
         self.update_watch()
 
     def closeEvent(self, ev):
-        if not getattr(self, "quitting", False) and QSystemTrayIcon.isSystemTrayAvailable():
+        if self.conf["sayori"] and not getattr(self, "quitting", False) and QSystemTrayIcon.isSystemTrayAvailable():
             ev.ignore()
             self.hide()
             return
@@ -1888,6 +1899,7 @@ class Window(QWidget):
         self.stop_watch()
         self.stop_core()
         super().closeEvent(ev)
+        QApplication.instance().quit()
 
 
 app = QApplication(sys.argv)
